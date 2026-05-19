@@ -65,3 +65,5 @@ cd ~/tools/to-webp && git pull && bun install
 ```
 
 No re-link needed — `bun link` symlinks to `index.js` directly, so edits and pulls take effect on the next invocation.
+
+<!-- Repo configured for SSH via github-personal alias on 2026-05-19 -->

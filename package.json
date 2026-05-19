@@ -1,0 +1,12 @@
+{
+  "name": "to-webp",
+  "version": "1.0.0",
+  "description": "Convert one or more image files to WebP, save them in pwd, with clear per-file logging.",
+  "type": "module",
+  "bin": {
+    "to-webp": "./index.js"
+  },
+  "dependencies": {
+    "sharp": "^0.33.5"
+  }
+}

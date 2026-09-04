@@ -1,9 +1,11 @@
 #!/usr/bin/env bun
 import sharp from "sharp";
 import { existsSync, statSync, readdirSync } from "node:fs";
-import { unlink } from "node:fs/promises";
+import { unlink, mkdtemp, rm } from "node:fs/promises";
 import { extname, basename, resolve, join, relative, dirname } from "node:path";
-import { cpus } from "node:os";
+import { cpus, tmpdir } from "node:os";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 
 const SUPPORTED = new Set([
   ".jpg",
@@ -18,6 +20,29 @@ const SUPPORTED = new Set([
   ".heif",
   ".svg",
 ]);
+
+// sharp's prebuilt libvips has no HEVC decoder (so every iPhone .heic fails)
+// and rejects >8-bit AVIF, both reported as "HEIC/HEIF support is not enabled".
+// macOS decodes both natively, so retry those through a throwaway lossless PNG.
+const SIPS_FAILED = "macOS could not decode this file";
+const run = promisify(execFile);
+
+const sipsCanRetry = (err) =>
+  process.platform === "darwin" && /heif|heic/i.test(err?.message ?? "");
+
+async function sipsToTempPng(inputPath) {
+  const dir = await mkdtemp(join(tmpdir(), "to-webp-"));
+  const path = join(dir, `${basename(inputPath, extname(inputPath))}.png`);
+  const cleanup = () => rm(dir, { recursive: true, force: true });
+  try {
+    await run("sips", ["-s", "format", "png", inputPath, "--out", path]);
+  } catch (e) {
+    await cleanup();
+    const why = (e.stderr || e.message || "").trim().split("\n")[0];
+    throw new Error(`${SIPS_FAILED}${why ? ` — ${why}` : ""}`);
+  }
+  return { path, cleanup };
+}
 
 const c = {
   green: (s) => `\x1b[32m${s}\x1b[0m`,
@@ -79,6 +104,7 @@ function friendlyError(err) {
     raw.includes("Input buffer contains unsupported image format")
   )
     return "File extension looks like an image, but the contents are not a valid image (corrupt or wrong type)";
+  if (raw.startsWith(SIPS_FAILED)) return raw;
   if (raw.toLowerCase().includes("heif") || raw.toLowerCase().includes("heic"))
     return "HEIC/HEIF support is not enabled in your installed sharp/libvips build";
   if (raw.includes("Input file is missing"))
@@ -340,10 +366,26 @@ await runWithConcurrency(tasks, concurrency, async (task) => {
       ? { lossless: true, effort: 4 }
       : { quality, effort: 4 };
     // { animated: true } preserves all frames of animated GIF/WebP inputs;
-    // it is a harmless no-op (single frame) for static images.
-    const info = await sharp(inputPath, { animated: true })
-      .webp(webpOpts)
-      .toFile(outPath);
+    // it is a harmless no-op (single frame) for static images. autoOrient is
+    // only for the sips retry, whose PNG has no EXIF left to orient by.
+    const convert = (src, autoOrient) => {
+      const pipeline = sharp(src, { animated: true });
+      if (autoOrient) pipeline.rotate();
+      return pipeline.webp(webpOpts).toFile(outPath);
+    };
+
+    let info;
+    try {
+      info = await convert(inputPath, false);
+    } catch (err) {
+      if (!sipsCanRetry(err)) throw err;
+      const tmp = await sipsToTempPng(inputPath);
+      try {
+        info = await convert(tmp.path, true);
+      } finally {
+        await tmp.cleanup();
+      }
+    }
     const sizeKB = (info.size / 1024).toFixed(1);
     const printedOut = relative(process.cwd(), outPath) || outName;
     console.log(

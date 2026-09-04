@@ -1,9 +1,11 @@
 #!/usr/bin/env bun
 import sharp from "sharp";
-import { existsSync, statSync, readdirSync, mkdirSync } from "node:fs";
-import { unlink } from "node:fs/promises";
+import { existsSync, statSync, readdirSync } from "node:fs";
+import { unlink, mkdtemp, rm } from "node:fs/promises";
 import { extname, basename, resolve, join, relative, dirname } from "node:path";
-import { cpus } from "node:os";
+import { cpus, tmpdir } from "node:os";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 
 const SUPPORTED = new Set([
   ".jpg",
@@ -18,6 +20,29 @@ const SUPPORTED = new Set([
   ".heif",
   ".svg",
 ]);
+
+// sharp's prebuilt libvips has no HEVC decoder (so every iPhone .heic fails)
+// and rejects >8-bit AVIF, both reported as "HEIC/HEIF support is not enabled".
+// macOS decodes both natively, so retry those through a throwaway lossless PNG.
+const SIPS_FAILED = "macOS could not decode this file";
+const run = promisify(execFile);
+
+const sipsCanRetry = (err) =>
+  process.platform === "darwin" && /heif|heic/i.test(err?.message ?? "");
+
+async function sipsToTempPng(inputPath) {
+  const dir = await mkdtemp(join(tmpdir(), "to-webp-"));
+  const path = join(dir, `${basename(inputPath, extname(inputPath))}.png`);
+  const cleanup = () => rm(dir, { recursive: true, force: true });
+  try {
+    await run("sips", ["-s", "format", "png", inputPath, "--out", path]);
+  } catch (e) {
+    await cleanup();
+    const why = (e.stderr || e.message || "").trim().split("\n")[0];
+    throw new Error(`${SIPS_FAILED}${why ? ` — ${why}` : ""}`);
+  }
+  return { path, cleanup };
+}
 
 const c = {
   green: (s) => `\x1b[32m${s}\x1b[0m`,
@@ -51,12 +76,14 @@ ${c.bold("Supported input types:")}
   ${[...SUPPORTED].join(" ")}
 
 ${c.bold("Output rules:")}
-  • Single file inputs → output saved directly in the current working directory.
-  • Directory inputs   → output goes to ./<dirname>-webp/ in pwd, mirroring the
-    source tree. Unsupported files (e.g. .DS_Store, .txt) are silently ignored.
-  • Output name collisions are resolved with a numeric suffix
-    (photo.webp → photo-1.webp). No existing file is ever overwritten.
-  • Already-.webp files are skipped (not failed).
+  • Output is always written ${c.bold("next to the source")} — same directory, same
+    base name, .webp extension (photo.png → photo.webp, right beside it).
+  • Directory inputs are walked recursively; each .webp lands in the same
+    subfolder as its source. Unsupported files (.DS_Store, .txt) are ignored.
+  • If the target .webp already exists, the source is skipped (idempotent —
+    safe to re-run on a folder). Use a fresh source or remove the .webp to redo.
+  • Within a single run, two sources mapping to one name (a.png + a.jpg) are
+    de-collided with a numeric suffix (a.webp, a-1.webp). Nothing is overwritten.
 
 ${c.bold("--delete-originals safety:")}
   • Only deletes a source after its WebP was successfully written.
@@ -77,6 +104,7 @@ function friendlyError(err) {
     raw.includes("Input buffer contains unsupported image format")
   )
     return "File extension looks like an image, but the contents are not a valid image (corrupt or wrong type)";
+  if (raw.startsWith(SIPS_FAILED)) return raw;
   if (raw.toLowerCase().includes("heif") || raw.toLowerCase().includes("heic"))
     return "HEIC/HEIF support is not enabled in your installed sharp/libvips build";
   if (raw.includes("Input file is missing"))
@@ -129,15 +157,11 @@ function pickUniqueOutputPath(outDir, baseNoExt, claimed) {
   return { outName, outPath };
 }
 
-function pickUniqueDirectory(baseName) {
-  let candidate = join(process.cwd(), `${baseName}-webp`);
-  let suffix = 1;
-  while (existsSync(candidate)) {
-    candidate = join(process.cwd(), `${baseName}-webp-${suffix}`);
-    suffix++;
-  }
-  mkdirSync(candidate, { recursive: true });
-  return candidate;
+// The canonical in-place target for a source: same dir, same base, .webp ext.
+function canonicalWebpTarget(inputPath) {
+  const dir = dirname(inputPath);
+  const baseNoExt = basename(inputPath, extname(inputPath));
+  return join(dir, `${baseNoExt}.webp`);
 }
 
 async function runWithConcurrency(items, limit, worker) {
@@ -213,9 +237,9 @@ if (inputs.length === 0) {
 }
 
 // Build the task list: each task knows its input path, output dir, and display name.
-// Tasks come from two sources:
-//   1. Explicit file args   → output dir = process.cwd(), display = basename
-//   2. Directory args walked → output dir = mirrored under ./<name>-webp/, display = relative path
+// In all cases output dir = dirname(source), so the .webp lands beside its source.
+//   1. Explicit file args   → output dir = source's folder, display = basename
+//   2. Directory args walked → output dir = each source's own folder, display = relative path
 const tasks = [];
 let preflightFailed = 0;
 let preflightSkipped = 0;
@@ -253,18 +277,23 @@ for (const inputArg of inputs) {
       preflightSkipped++;
       continue;
     }
-    const outRoot = pickUniqueDirectory(basename(absPath) || "to-webp");
     console.log(
       c.dim(
-        `Found ${found.length} image(s) under ${displayName}/ → output: ${relative(process.cwd(), outRoot) || "."}`,
+        `Found ${found.length} image(s) under ${displayName}/ → output: alongside each source`,
       ),
     );
     for (const f of found) {
-      const outSubdir = join(outRoot, dirname(f.relativeFromRoot));
-      mkdirSync(outSubdir, { recursive: true });
+      // Skip sources whose .webp already sits beside them — keeps re-runs idempotent.
+      if (existsSync(canonicalWebpTarget(f.inputPath))) {
+        console.log(
+          `${c.yellow("⊘")} ${c.bold(f.relativeFromRoot)} — ${basename(canonicalWebpTarget(f.inputPath))} already exists, skipping`,
+        );
+        preflightSkipped++;
+        continue;
+      }
       tasks.push({
         inputPath: f.inputPath,
-        outputDir: outSubdir,
+        outputDir: dirname(f.inputPath),
         displayName: f.relativeFromRoot,
       });
     }
@@ -288,9 +317,18 @@ for (const inputArg of inputs) {
     continue;
   }
 
+  // Skip if the .webp already sits beside the source — keeps re-runs idempotent.
+  if (existsSync(canonicalWebpTarget(absPath))) {
+    console.log(
+      `${c.yellow("⊘")} ${c.bold(displayName)} — ${basename(canonicalWebpTarget(absPath))} already exists, skipping`,
+    );
+    preflightSkipped++;
+    continue;
+  }
+
   tasks.push({
     inputPath: absPath,
-    outputDir: process.cwd(),
+    outputDir: dirname(absPath),
     displayName,
   });
 }
@@ -327,7 +365,27 @@ await runWithConcurrency(tasks, concurrency, async (task) => {
     const webpOpts = lossless
       ? { lossless: true, effort: 4 }
       : { quality, effort: 4 };
-    const info = await sharp(inputPath).webp(webpOpts).toFile(outPath);
+    // { animated: true } preserves all frames of animated GIF/WebP inputs;
+    // it is a harmless no-op (single frame) for static images. autoOrient is
+    // only for the sips retry, whose PNG has no EXIF left to orient by.
+    const convert = (src, autoOrient) => {
+      const pipeline = sharp(src, { animated: true });
+      if (autoOrient) pipeline.rotate();
+      return pipeline.webp(webpOpts).toFile(outPath);
+    };
+
+    let info;
+    try {
+      info = await convert(inputPath, false);
+    } catch (err) {
+      if (!sipsCanRetry(err)) throw err;
+      const tmp = await sipsToTempPng(inputPath);
+      try {
+        info = await convert(tmp.path, true);
+      } finally {
+        await tmp.cleanup();
+      }
+    }
     const sizeKB = (info.size / 1024).toFixed(1);
     const printedOut = relative(process.cwd(), outPath) || outName;
     console.log(

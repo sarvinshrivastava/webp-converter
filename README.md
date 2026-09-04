@@ -22,7 +22,7 @@ to-webp photo.jpg
 # Many files
 to-webp photo1.jpg photo2.png screenshot.gif
 
-# Whole directory (recursive, mirrors tree under ./<dirname>-webp/)
+# Whole directory (recursive; each .webp lands beside its source)
 to-webp ./images
 
 # Quality / encoding mode
@@ -44,6 +44,19 @@ to-webp --help
 `.jpg` `.jpeg` `.png` `.gif` `.tif` `.tiff` `.bmp` `.avif` `.heic` `.heif` `.svg`
 
 Unsupported files and existing `.webp` files are skipped (not counted as errors). Files that fail to convert are reported per-file with a plain-English reason.
+
+Animated GIFs keep every frame — they are not flattened to frame 1.
+
+## Output location
+
+Every `.webp` is written **next to its source**: same directory, same base name
+(`photos/trip/a.png` → `photos/trip/a.webp`). Directory inputs are walked
+recursively and each output stays in its source's own subfolder.
+
+Re-runs are idempotent: if the target `.webp` already sits beside a source, that
+source is skipped. Delete the `.webp` to force a redo. Within one run, two
+sources that map to the same name (`a.png` + `a.jpg`) are de-collided with a
+numeric suffix (`a.webp`, `a-1.webp`) — nothing is ever overwritten.
 
 ## Exit codes
 
